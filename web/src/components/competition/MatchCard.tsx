@@ -1,7 +1,7 @@
 'use client';
 import Image from 'next/image';
 import EntityLink from '@/components/ui/EntityLink';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { Match, Team } from '@/lib/types';
 import { formatMatchDate, countdownLabel, localize, teamNameLines, cloudinaryUrl, isKickoffTbd, kickoffTimeLabel } from '@/lib/utils';
 
@@ -37,6 +37,28 @@ export default function MatchCard({ match, homeTeam, awayTeam, locale, showGroup
     (match.awayScore > match.homeScore! ||
      (match.homeScore === match.awayScore && match.awayPenalty != null && match.awayPenalty > match.homePenalty!));
 
+  // A finished match with a winner fades the loser, so the result reads at a
+  // glance without reading the score. A draw fades neither.
+  const decided = homeWon || awayWon;
+
+  // Flash the card when a live score changes under the home feed's 45s refresh
+  // (a goal). The first render only records the score; a later change flashes.
+  const scoreKey = `${match.homeScore ?? ''}-${match.awayScore ?? ''}`;
+  const prevScore = useRef<{ id: string; key: string } | null>(null);
+  const [flash, setFlash] = useState(0);
+  useEffect(() => {
+    const prev = prevScore.current;
+    prevScore.current = { id: match.id, key: scoreKey };
+    if (prev && prev.id === match.id && prev.key !== scoreKey && isLive) {
+      setFlash(n => n + 1);
+    }
+  }, [match.id, scoreKey, isLive]);
+  useEffect(() => {
+    if (!flash) return;
+    const t = setTimeout(() => setFlash(0), 2500);
+    return () => clearTimeout(t);
+  }, [flash]);
+
   const [countdown, setCountdown] = useState<string | null>(null);
   useEffect(() => {
     if (isCompleted || isLive || tbd) return;  // no countdown without a kickoff time
@@ -47,15 +69,15 @@ export default function MatchCard({ match, homeTeam, awayTeam, locale, showGroup
   }, [isCompleted, isLive, tbd, match.date, match.time, locale]);
 
   return (
-    <div className="relative isolate bg-gradient-to-b from-cardBg to-cardBg2 border border-bdr rounded-xl p-3 mb-2 cursor-pointer transition-all hover:border-aqua/30 hover:shadow-[0_10px_30px_-18px_rgba(0,0,0,0.6)] active:opacity-80">
+    <div key={flash || undefined} className={`relative isolate ${flash ? 'goal-flash' : ''} bg-gradient-to-b from-cardBg to-cardBg2 border border-bdr rounded-xl p-3 mb-2 cursor-pointer transition-all hover:border-aqua/30 hover:shadow-[0_10px_30px_-18px_rgba(0,0,0,0.6)] active:opacity-80`}>
       {showGroup && match.group && (
         <p className="text-[11px] font-bold text-teal mb-2 truncate">{match.group}</p>
       )}
       <div className="flex items-center gap-2">
         {/* Home */}
-        <div className="flex-1 flex flex-col items-center gap-1">
+        <div className={`flex-1 flex flex-col items-center gap-1 ${decided && !homeWon ? 'opacity-50' : ''}`}>
           <Logo url={homeTeam?.logo} name={homeName} />
-          <p className={`text-xs text-center leading-tight ${homeWon ? 'text-gold font-bold' : 'text-text'}`}>
+          <p className={`text-xs text-center leading-tight ${homeWon ? 'text-gold font-extrabold' : 'text-text'}`}>
             {homeName}
           </p>
           {home.alias && <p className="text-hint text-[10px] text-center leading-tight">{home.alias}</p>}
@@ -67,7 +89,7 @@ export default function MatchCard({ match, homeTeam, awayTeam, locale, showGroup
             <>
               {match.homeScore != null ? (
                 <div className="bg-darkBg border border-bdr rounded-lg px-3 py-1 shadow-inner">
-                  <span className="text-aqua font-extrabold text-lg tnum tracking-tight">{match.homeScore} - {match.awayScore}</span>
+                  <span className="text-aqua font-extrabold text-xl tnum tracking-tight">{match.homeScore} - {match.awayScore}</span>
                 </div>
               ) : (
                 <span className="text-hint font-extrabold text-base tnum">– : –</span>
@@ -95,7 +117,7 @@ export default function MatchCard({ match, homeTeam, awayTeam, locale, showGroup
               {match.homeScore != null ? (
                 <>
                   <div className="bg-red-500/20 border border-red-500 rounded-lg px-3 py-1 shadow-inner">
-                    <span className="text-red-400 font-extrabold text-lg tnum tracking-tight">{match.homeScore} - {match.awayScore}</span>
+                    <span className="text-red-400 font-extrabold text-xl tnum tracking-tight">{match.homeScore} - {match.awayScore}</span>
                   </div>
                   {match.homePenalty != null && match.awayPenalty != null && (
                     <span className="text-gold text-[10px] font-medium tnum">
@@ -138,9 +160,9 @@ export default function MatchCard({ match, homeTeam, awayTeam, locale, showGroup
         </div>
 
         {/* Away */}
-        <div className="flex-1 flex flex-col items-center gap-1">
+        <div className={`flex-1 flex flex-col items-center gap-1 ${decided && !awayWon ? 'opacity-50' : ''}`}>
           <Logo url={awayTeam?.logo} name={awayName} />
-          <p className={`text-xs text-center leading-tight ${awayWon ? 'text-gold font-bold' : 'text-text'}`}>
+          <p className={`text-xs text-center leading-tight ${awayWon ? 'text-gold font-extrabold' : 'text-text'}`}>
             {awayName}
           </p>
           {away.alias && <p className="text-hint text-[10px] text-center leading-tight">{away.alias}</p>}

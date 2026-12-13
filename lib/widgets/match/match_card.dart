@@ -26,6 +26,15 @@ class MatchCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return _GoalFlash(
+      matchId: match.id,
+      scoreKey: '${match.homeScore ?? ''}-${match.awayScore ?? ''}',
+      isLive: match.isLive,
+      child: _card(context),
+    );
+  }
+
+  Widget _card(BuildContext context) {
     return Card(
       child: InkWell(
         onTap: onTap,
@@ -88,24 +97,30 @@ class MatchCard extends StatelessWidget {
          (match.homeScore == match.awayScore &&
           match.awayPenalty != null && match.awayPenalty! > match.homePenalty!));
 
+    // A finished match with a winner fades the loser, so the result reads at a
+    // glance without reading the score. A draw fades neither.
+    final decided = homeWon || awayWon;
     return Row(
       children: [
-        Expanded(child: _teamCol(homeTeam, match.homeTeamId, winner: homeWon)),
+        Expanded(child: _teamCol(homeTeam, match.homeTeamId,
+            winner: homeWon, faded: decided && !homeWon)),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: _buildScoreOrTime(),
         ),
-        Expanded(child: _teamCol(awayTeam, match.awayTeamId, winner: awayWon)),
+        Expanded(child: _teamCol(awayTeam, match.awayTeamId,
+            winner: awayWon, faded: decided && !awayWon)),
       ],
     );
   }
 
-  Widget _teamCol(Team? team, String fallback, {required bool winner}) {
+  Widget _teamCol(Team? team, String fallback,
+      {required bool winner, bool faded = false}) {
     // Club is the identity; the academy/sponsor second name sits beneath it —
     // matching the competition/team views (getName alone showed only the alias).
     final lines = team?.nameLines(locale);
     final primary = lines?.primary ?? fallback;
-    return Column(
+    final col = Column(
       children: [
         CachedLogo(url: team?.logo, size: 40),
         const SizedBox(height: 4),
@@ -117,7 +132,7 @@ class MatchCard extends StatelessWidget {
           style: TextStyle(
             color: winner ? AppColors.aqua : AppColors.white,
             fontSize: 12,
-            fontWeight: winner ? FontWeight.bold : FontWeight.w600,
+            fontWeight: winner ? FontWeight.w800 : FontWeight.w600,
           ),
         ),
         if (lines?.alias != null)
@@ -130,6 +145,7 @@ class MatchCard extends StatelessWidget {
           ),
       ],
     );
+    return faded ? Opacity(opacity: 0.5, child: col) : col;
   }
 
   Widget _buildScoreOrTime() {
@@ -166,8 +182,8 @@ class MatchCard extends StatelessWidget {
                 '${match.homeScore} - ${match.awayScore}',
                 style: TextStyle(
                   color: AppColors.aqua,
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
+                  fontSize: 21,
+                  fontWeight: FontWeight.w800,
                 ),
               ),
             )
@@ -206,8 +222,8 @@ class MatchCard extends StatelessWidget {
                 '${match.homeScore} - ${match.awayScore}',
                 style: TextStyle(
                   color: AppColors.red,
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
+                  fontSize: 21,
+                  fontWeight: FontWeight.w800,
                 ),
               ),
             ),
@@ -356,6 +372,89 @@ class MatchCard extends StatelessWidget {
             style: TextStyle(
                 color: color, fontSize: 11, fontWeight: FontWeight.bold)),
       );
+}
+
+// ── Goal flash ─────────────────────────────────────────────────────────────────
+
+/// Glows the card red for a moment when a live match's score changes under the
+/// home feed's 45s refresh (a goal). The first build only records the score;
+/// a different match reusing this element (list rows shifting) never flashes.
+class _GoalFlash extends StatefulWidget {
+  final String matchId;
+  final String scoreKey;
+  final bool isLive;
+  final Widget child;
+  const _GoalFlash({
+    required this.matchId,
+    required this.scoreKey,
+    required this.isLive,
+    required this.child,
+  });
+
+  @override
+  State<_GoalFlash> createState() => _GoalFlashState();
+}
+
+class _GoalFlashState extends State<_GoalFlash>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2400),
+  );
+
+  @override
+  void didUpdateWidget(covariant _GoalFlash old) {
+    super.didUpdateWidget(old);
+    if (old.matchId == widget.matchId &&
+        old.scoreKey != widget.scoreKey &&
+        widget.isLive &&
+        !(MediaQuery.maybeDisableAnimationsOf(context) ?? false)) {
+      _ctrl.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      child: widget.child,
+      builder: (_, child) {
+        // Rise fast, hold, fade out: 0 → 1 over the first 15%, back to 0 by the end.
+        final t = _ctrl.value;
+        final a = !_ctrl.isAnimating
+            ? 0.0
+            : t < 0.15
+                ? t / 0.15
+                : t < 0.6
+                    ? 1.0
+                    : (1 - t) / 0.4;
+        if (a <= 0) return child!;
+        return DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.red.withValues(alpha: 0.9 * a),
+                spreadRadius: 2,
+              ),
+              BoxShadow(
+                color: AppColors.red.withValues(alpha: 0.35 * a),
+                blurRadius: 18,
+                spreadRadius: 2,
+              ),
+            ],
+          ),
+          child: child,
+        );
+      },
+    );
+  }
 }
 
 // ── Pulsing live indicator ─────────────────────────────────────────────────────
