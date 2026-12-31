@@ -1,7 +1,7 @@
 name: youthscores
 description: Youth Scores - Egyptian youth football tournament tracker.
 publish_to: 'none'
-version: 22.0.0+32
+version: 23.0.0+33
 
 environment:
   sdk: ^3.12.1
@@ -33,6 +33,7 @@ dependencies:
   app_links: ^6.3.2
   in_app_review: ^2.0.10
   sentry_flutter: ^9.0.0
+  visibility_detector: ^0.4.0+2
 
 dev_dependencies:
   flutter_test:

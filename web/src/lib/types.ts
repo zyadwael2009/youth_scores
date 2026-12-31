@@ -44,6 +44,7 @@ export interface AdItem {
   feed_position?: number;  // native card shows after the Nth match (from anchor)
   feed_repeat?: number | null;  // repeat every N matches after that; null = once
   format?: string;      // feed creative shape: banner (2:1 card) | square (1:1 rail tile)
+  start_date?: string;
   expire_date?: string;
 }
 
@@ -76,8 +77,20 @@ export interface ConfigData {
   venues: Venue[];
   news: NewsItem[];
   ads: AdItem[];
+  ad_settings?: AdSettings;
   app_version?: AppVersion;
 }
+
+/** How often the fullscreen ad may show — one rule for web and Android. */
+export interface AdSettings {
+  /** Minutes after one interstitial before the next; 0 = every competition open. */
+  interstitial_gap_minutes: number;
+  /** Seconds before the interstitial can be closed. */
+  countdown_seconds: number;
+}
+
+// Used until the config feed (or an older cached copy without the field) says otherwise.
+export const DEFAULT_AD_SETTINGS: AdSettings = { interstitial_gap_minutes: 3, countdown_seconds: 5 };
 
 // ── Competition data ──────────────────────────────────────────────────────────
 
@@ -104,6 +117,9 @@ export interface Team {
   name: string | Localized;
   /** The club's own name. Differs from `name` only when the team overrides it. */
   clubName?: string | Localized;
+  /** For tight places (the knockout tree): the club's typed short name, or its
+   *  name trimmed on the server. */
+  shortName?: Localized;
   logo?: string;
   field?: string;
   fieldurl?: string;
@@ -186,7 +202,29 @@ export interface CompetitionData {
   venues: string[];
   standings?: StandingsBlock[];
   stages?: StageInfo[];
+  /** One tree per knockout stage that has one (absent from older feeds). */
+  knockout?: KoTree[];
 }
+
+// ── Knockout tree (backend: services/knockout.py stage_tree) ───────────────────
+/** A side of a tie: the team once known, and where it comes from when it isn't
+ *  a fixed team (the winner / loser of tie number `from`). */
+export interface KoSide { team: string | null; from?: number; takes?: 'winner' | 'loser' }
+export interface KoTie {
+  number: number;
+  /** Column of the tree, 1 = the first round; 0 = the third-place match. */
+  round: number;
+  slot: number;
+  legs: number;
+  thirdPlace: boolean;
+  a: KoSide;
+  b: KoSide;
+  /** Goals over the legs played so far, from side a's and side b's view. */
+  score: { a: number; b: number; aPens: number | null; bPens: number | null } | null;
+  winner: string | null;
+  matches: { id: string; leg: number }[];
+}
+export interface KoTree { stageId: string; rounds: { round: number; name: Localized }[]; ties: KoTie[] }
 
 export interface StageInfo { id: string; name: Localized; order: number }
 
@@ -223,6 +261,9 @@ export interface HomeMatch {
   time: string;
   status: string;
   group: string;
+  /** The stage's name, set only when the competition is played in several
+   *  stages (each restarts its rounds and groups). */
+  stageName?: Localized | null;
   venue: string;
   venueId?: string;
   note?: string;

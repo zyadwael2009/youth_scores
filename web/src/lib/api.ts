@@ -1,4 +1,7 @@
-import type { ConfigData, CompetitionData, Match, MatchSub, Team, Players, AgeGroup, Sector, Competition, Season, Localized, HomeMatch, StandingsBlock, StageInfo } from './types';
+import { DEFAULT_AD_SETTINGS } from './types';
+import type { AdSettings, ConfigData, CompetitionData, Match, MatchSub, Team, Players, AgeGroup, Sector, Competition, Season, Localized, HomeMatch, StandingsBlock, StageInfo, KoSide, KoTree } from './types';
+
+import { deviceId } from './deviceId';
 
 // Default to a same-origin (relative) API: the Flask backend serves this site,
 // so /api/... resolves to whatever host the browser is on (Railway temp domain,
@@ -26,7 +29,8 @@ async function adEvent(id: number, kind: 'impression' | 'click', placement?: str
     await fetch(`${API_ORIGIN}/api/ads/${id}/${kind}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ platform: 'web', ...(placement ? { placement } : {}) }),
+      // The device id lets the server drop this browser's repeat events.
+      body: JSON.stringify({ platform: 'web', device_id: deviceId(), ...(placement ? { placement } : {}) }),
       keepalive: true, // survive the navigation a click triggers
     });
   } catch { /* analytics must never disrupt the user */ }
@@ -169,6 +173,8 @@ function parseTeam(j: Record<string, unknown>): Team {
     field:          j.field ? String(j.field) : undefined,
     fieldurl:       j.fieldurl ? String(j.fieldurl) : undefined,
     clubName:       parseLocalized(j.club_name),
+    shortName:      typeof j.short_name === 'object' && j.short_name
+                      ? (parseLocalized(j.short_name) as Localized) : undefined,
     city:           parseLocalized(j.city),
     information:    j.information ? String(j.information) : undefined,
     players:        j.players && typeof j.players === 'object'
@@ -327,9 +333,24 @@ export async function fetchConfig(opts?: { fresh?: boolean }): Promise<ConfigDat
         feed_position:    a.feed_position != null ? Number(a.feed_position) : undefined,
         feed_repeat:      a.feed_repeat    != null ? Number(a.feed_repeat)  : undefined,
         format:           a.format           ? String(a.format)           : undefined,
+        start_date:       a.start_date       ? String(a.start_date)       : undefined,
         expire_date:      a.expire_date      ? String(a.expire_date)      : undefined,
       })),
+    ad_settings: parseAdSettings(data.ad_settings),
     app_version: data.app_version,
+  };
+}
+
+// Whole non-negative numbers only; anything else keeps the default.
+function parseAdSettings(raw: unknown): AdSettings {
+  const o = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
+  const n = (v: unknown, d: number) => {
+    const x = Number(v);
+    return v != null && Number.isInteger(x) && x >= 0 ? x : d;
+  };
+  return {
+    interstitial_gap_minutes: n(o.interstitial_gap_minutes, DEFAULT_AD_SETTINGS.interstitial_gap_minutes),
+    countdown_seconds:        n(o.countdown_seconds, DEFAULT_AD_SETTINGS.countdown_seconds),
   };
 }
 
@@ -351,6 +372,7 @@ function parseHomeMatch(j: Record<string, unknown>): HomeMatch {
     time:        String(j.time ?? ''),
     status:      String(j.status ?? ''),
     group:       String(j.group ?? ''),
+    stageName:   (parseLocalized(j.stage_name) as Localized) ?? null,
     venue:       String(j.venue ?? ''),
     venueId:     j.venue_id ? String(j.venue_id) : undefined,
     note:        j.note ? String(j.note) : undefined,
@@ -528,5 +550,47 @@ export async function fetchCompetition(url: string, opts?: { fresh?: boolean }):
     venues: parseList(j.venues),
     standings: parseStandings(j.standings),
     stages: (Array.isArray(j.stages) ? j.stages : []).map(parseStage).filter((s: StageInfo | null): s is StageInfo => s != null),
+    knockout: parseKnockout(j.knockout),
   };
+}
+
+// The knockout trees. Team ids stay strings like everywhere else in the feed.
+function parseKnockout(raw: unknown): KoTree[] {
+  if (!Array.isArray(raw)) return [];
+  const obj = (v: unknown) => (typeof v === 'object' && v !== null ? v as Record<string, unknown> : {});
+  const side = (v: unknown): KoSide => {
+    const s = obj(v);
+    return {
+      team: s.team != null ? String(s.team) : null,
+      from: s.from != null ? Number(s.from) : undefined,
+      takes: s.takes === 'loser' ? 'loser' : s.from != null ? 'winner' : undefined,
+    };
+  };
+  return raw.map(obj).map(t => ({
+    stageId: String(t.stage_id ?? ''),
+    rounds: (Array.isArray(t.rounds) ? t.rounds : []).map(obj).map(r => ({
+      round: Number(r.round ?? 0),
+      name: (parseLocalized(r.name) as Localized) ?? { ar: '', en: '' },
+    })),
+    ties: (Array.isArray(t.ties) ? t.ties : []).map(obj).map(x => {
+      const sc = x.score ? obj(x.score) : null;
+      return {
+        number: Number(x.number ?? 0),
+        round: Number(x.round ?? 0),
+        slot: Number(x.slot ?? 0),
+        legs: Number(x.legs ?? 1),
+        thirdPlace: Boolean(x.third_place),
+        a: side(x.a),
+        b: side(x.b),
+        score: sc ? {
+          a: Number(sc.a ?? 0), b: Number(sc.b ?? 0),
+          aPens: sc.a_pens != null ? Number(sc.a_pens) : null,
+          bPens: sc.b_pens != null ? Number(sc.b_pens) : null,
+        } : null,
+        winner: x.winner != null ? String(x.winner) : null,
+        matches: (Array.isArray(x.matches) ? x.matches : []).map(obj)
+          .map(m => ({ id: String(m.id ?? ''), leg: Number(m.leg ?? 1) })),
+      };
+    }),
+  })).filter(t => t.ties.length > 0);
 }

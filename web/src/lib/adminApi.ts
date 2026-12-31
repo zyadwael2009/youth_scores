@@ -280,7 +280,7 @@ export interface AdminStats {
   matches: { total: number; played: number; remaining: number };
   averages: { goals_per_match: number; players_per_team: number; teams_per_competition: number };
   active_season: string | null;
-  competitions: { id: number; name: string; sector: string; age: string; played: number; total: number; followers: number }[];
+  competitions: { id: number; name: string; sector: string; age: string; played: number; total: number; due?: number; followers: number }[];
   // "Most followed" — anonymous device follows, sorted desc, global (not scoped
   // by the season/competition filter).
   follows: {
@@ -328,6 +328,43 @@ export interface AdStatRow  { id: number; name: string; impressions: number; cli
 export interface AdDailyRow { date: string; impressions: number; clicks: number; }
 export const apiAdStats = (t: string) => get<{ ads: AdStatRow[]; daily: AdDailyRow[] }>(t, '/api/admin/ads/stats');
 
+// One ad's report over a date range (defaults to its campaign so far).
+export interface AdSplitRow { key: string; impressions: number; clicks: number; ctr: number; }
+export interface AdReport {
+  ad: { id: number; name: string; start_date: string | null; expire_date: string | null };
+  from: string; to: string;
+  totals: { impressions: number; clicks: number; ctr: number };
+  by_platform: AdSplitRow[]; by_placement: AdSplitRow[]; daily: AdDailyRow[];
+}
+const adRangeQuery = (from?: string, to?: string) => {
+  const q = new URLSearchParams();
+  if (from) q.set('from', from);
+  if (to) q.set('to', to);
+  const s = q.toString();
+  return s ? `?${s}` : '';
+};
+export const apiAdReport = (t: string, id: number, from?: string, to?: string) =>
+  get<AdReport>(t, `/api/admin/ads/${id}/stats${adRangeQuery(from, to)}`);
+/** The same report as a CSV file (for the advertiser): fetched with the token,
+ *  then saved through a temporary link, since a plain link can't send it. */
+export async function apiDownloadAdCsv(t: string, id: number, from?: string, to?: string): Promise<void> {
+  const res = await fetch(`${API_ORIGIN}/api/admin/ads/${id}/stats.csv${adRangeQuery(from, to)}`, { headers: headers(t) });
+  if (!res.ok) { await parse(res); return; }  // throws the server's message
+  const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? `ad-${id}.csv`;
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ── ad frequency (shared by web and Android) ──────────────────────────────────
+export interface AdSettingsInfo { interstitial_gap_minutes: number; countdown_seconds: number; }
+export const apiGetAdSettings = (t: string) =>
+  get<{ ad_settings: AdSettingsInfo }>(t, '/api/admin/ad-settings').then(d => d.ad_settings);
+export const apiSetAdSettings = (t: string, b: AdSettingsInfo) =>
+  send<{ ad_settings: AdSettingsInfo }>(t, 'PUT', '/api/admin/ad-settings', b).then(d => d.ad_settings);
+
 // ── app version gate (Android update prompt) ───────────────────────────────────
 export interface AppVersionInfo { version_code: string; version_name: string; force_update: boolean; }
 export const apiGetAppVersion = (t: string) =>
@@ -340,7 +377,8 @@ export const apiSetAppVersion = (t: string, b: { version_code: string; version_n
 export interface MSeason { id: number; name_ar: string | null; name_en: string | null; start_date: string; end_date: string; is_active: boolean; }
 export interface MAge { id: number; name_ar: string | null; name_en: string | null; oldest_birth_year: number; }
 export interface MClub {
-  id: number; name_ar: string | null; name_en: string | null; city_ar: string | null; city_en: string | null;
+  id: number; name_ar: string | null; name_en: string | null; short_name_ar: string | null; short_name_en: string | null;
+  city_ar: string | null; city_en: string | null;
   logo_url: string | null; website_url: string | null; facebook_url: string | null; instagram_url: string | null;
   twitter_url: string | null; youtube_url: string | null; established: string | null;
 }
@@ -524,3 +562,38 @@ export async function apiUploadImage(token: string, file: File): Promise<string>
   if (!res.ok) throw new Error((data as { error?: string }).error || 'فشل رفع الصورة');
   return (data as { url: string }).url;
 }
+
+// ── knockout tree (backend: app/api/knockout.py) ──────────────────────────────
+// A tie is one box of the tree; each side is a fixed team, or the winner / loser
+// of an earlier tie. Who went through is worked out on the server from the
+// matches, so the tree is always reloaded after a change.
+export type KoTakes = 'winner' | 'loser';
+export interface KoSide {
+  team_id: number | null; from_tie_id: number | null; takes: KoTakes | null;
+  /** The team filling the side right now (fixed, or decided upstream). */
+  team: number | null; team_name: string | null;
+}
+export interface KoMatch {
+  id: number; leg: number; status: string; home_team_id: number; away_team_id: number;
+  home_score: number | null; away_score: number | null;
+}
+export interface KoTie {
+  id: number; number: number; round_no: number; slot: number; legs: 1 | 2; is_third_place: boolean;
+  a: KoSide; b: KoSide;
+  score: { a: number; b: number; a_pens: number | null; b_pens: number | null } | null;
+  winner: number | null; matches: KoMatch[];
+}
+export interface KoRound { round_no: number; name: { ar: string; en: string }; custom: boolean }
+export interface KoTree { stage_id: number; final_round: number; rounds: KoRound[]; ties: KoTie[] }
+/** A side to save: a team, an earlier tie's winner/loser, or empty. */
+export type KoSideIn = { team_id: number } | { from_tie_id: number; takes: KoTakes } | Record<string, never>;
+
+export const apiKoTree = (t: string, sid: number) => get<KoTree>(t, `/api/admin/stages/${sid}/knockout`);
+export const apiKoCreateTie = (t: string, sid: number, b: Record<string, unknown>) => send<KoTree>(t, 'POST', `/api/admin/stages/${sid}/ties`, b);
+export const apiKoUpdateTie = (t: string, id: number, b: Record<string, unknown>) => send<KoTree>(t, 'PATCH', `/api/admin/ties/${id}`, b);
+export const apiKoDeleteTie = (t: string, id: number) => send<KoTree>(t, 'DELETE', `/api/admin/ties/${id}`);
+export const apiKoRoundNames = (t: string, sid: number, rounds: { round_no: number; name_ar?: string; name_en?: string }[]) =>
+  send<KoTree>(t, 'PUT', `/api/admin/stages/${sid}/knockout/rounds`, { rounds });
+/** Create the tie's match (or both legs); `home` is the side hosting the first leg. */
+export const apiKoCreateMatches = (t: string, id: number, home: 'a' | 'b') =>
+  send<KoTree & { created: number[] }>(t, 'POST', `/api/admin/ties/${id}/matches`, { home });

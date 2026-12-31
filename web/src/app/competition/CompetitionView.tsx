@@ -21,6 +21,7 @@ import { competitionDataUrl } from '@/lib/api';
 import { roundGoalExtremes, roundName } from '@/lib/utils';
 import { useDocumentMeta } from '@/lib/useDocumentMeta';
 import EntityLink from '@/components/ui/EntityLink';
+import KnockoutTab from './KnockoutTab';
 
 // View-state (tab/team/stat/week) lives in query params; write it onto the CURRENT
 // path so it works on both the legacy /competition?id= form and the /competition/5/
@@ -211,6 +212,21 @@ function MatchesTab({ matches: allMatches, teams, locale, stickyTop, initialWeek
       </div>
     </div>
   );
+}
+
+// A team's matches split by stage, in stage order, each sorted by date. With no
+// stage tabs (`stages` empty) it is one untitled section, as before. A match in a
+// stage missing from `stages` goes in an untitled section at the end.
+function byStage(ms: Match[], stages: StageInfo[]): [StageInfo | null, Match[]][] {
+  const sorted = [...ms].sort((a, b) => a.date.localeCompare(b.date));
+  if (!stages.length) return [[null, sorted]];
+  const out: [StageInfo | null, Match[]][] = stages
+    .map(s => [s, sorted.filter(m => m.stageId === s.id)] as [StageInfo, Match[]])
+    .filter(([, list]) => list.length > 0);
+  const known = new Set(stages.map(s => s.id));
+  const rest = sorted.filter(m => !known.has(m.stageId));
+  if (rest.length) out.push([null, rest]);
+  return out;
 }
 
 // ── Standings Tab ─────────────────────────────────────────────────────────────
@@ -1152,7 +1168,7 @@ function calcTeamMatchStats(matches: Match[], teamId: string, homeOnly?: boolean
 
 // ── Team Detail Modal ─────────────────────────────────────────────────────────
 
-function TeamDetail({ teamId, matches, teams, locale, onClose, onTeamClick, compTitle }: { teamId: string; matches: Match[]; teams: Team[]; locale: string; onClose: () => void; onTeamClick?: (id: string) => void; compTitle?: string }) {
+function TeamDetail({ teamId, matches, teams, locale, onClose, onTeamClick, compTitle, stages = [], onShowRoad }: { teamId: string; matches: Match[]; teams: Team[]; locale: string; onClose: () => void; onTeamClick?: (id: string) => void; compTitle?: string; stages?: StageInfo[]; onShowRoad?: () => void }) {
   const router = useRouter();
   const params = useSearchParams();
   // The team's active sub-tab lives in the URL (?teamtab=squad) so it's shareable
@@ -1230,6 +1246,15 @@ function TeamDetail({ teamId, matches, teams, locale, onClose, onTeamClick, comp
           </div>
         </div>
       </div>
+
+      {/* The team's road through the knockout tree, when it has one. */}
+      {onShowRoad && (
+        <button onClick={onShowRoad}
+          className="bg-cardBg border-b border-bdr px-4 py-2.5 text-start text-gold text-xs font-bold flex items-center gap-2">
+          🏆 {isAr ? 'طريقه في الأدوار الإقصائية' : 'Its road through the knockout'}
+          <span className="ms-auto">‹</span>
+        </button>
+      )}
 
       <TabStrip tabs={tabs} current={tab} onChange={setTab} />
 
@@ -1323,11 +1348,25 @@ function TeamDetail({ teamId, matches, teams, locale, onClose, onTeamClick, comp
           <div className="space-y-2">
             {teamMatches.length === 0
               ? <p className="text-center text-hint py-8">{isAr ? 'لا توجد مباريات' : 'No matches'}</p>
-              : [...teamMatches].sort((a, b) => a.date.localeCompare(b.date)).map(m => (
-                  <MatchCard key={m.id} match={m}
-                    homeTeam={teams.find(t => t.id === m.homeTeamId)}
-                    awayTeam={teams.find(t => t.id === m.awayTeamId)}
-                    locale={locale} />
+              : byStage(teamMatches, stages).map(([st, ms]) => (
+                  // One section per stage when the competition has several: the
+                  // team can sit in a different group in each, and the cards'
+                  // group names alone don't say which stage they belong to.
+                  <div key={st?.id ?? '__'} className="space-y-2">
+                    {st && (
+                      <div className="flex items-center gap-2 px-0.5 pt-1">
+                        <span className="text-aqua text-xs font-bold">{stageLabel(st, locale)}</span>
+                        <span className="flex-1 h-px bg-bdr/60" />
+                        <span className="bg-aqua/10 text-aqua text-[10px] font-bold rounded-full px-2 py-0.5 tnum">{ms.length}</span>
+                      </div>
+                    )}
+                    {ms.map(m => (
+                      <MatchCard key={m.id} match={m}
+                        homeTeam={teams.find(t => t.id === m.homeTeamId)}
+                        awayTeam={teams.find(t => t.id === m.awayTeamId)}
+                        locale={locale} />
+                    ))}
+                  </div>
                 ))}
           </div>
         )}
@@ -1484,7 +1523,8 @@ function TeamDetail({ teamId, matches, teams, locale, onClose, onTeamClick, comp
 // The main tabs, serialized to the URL by name (not array index) so a shared
 // link says what it points at and survives the tabs being reordered. Legacy
 // numeric links (?tab=1) are still accepted on read for backward compatibility.
-const TAB_SLUGS = ['matches', 'standings', 'teams', 'stats'] as const;
+// 'knockout' is shown only for a competition with a knockout tree.
+const TAB_SLUGS = ['matches', 'standings', 'teams', 'stats', 'knockout'] as const;
 
 function tabIndexFromParam(raw: string | null): number {
   if (!raw) return 0;
@@ -1524,7 +1564,7 @@ export default function CompetitionView({ id: idProp }: { id?: string }) {
   const { config, competition, compLoading, compError, compTitle, loadCompetition, refreshCompetition, refreshCompetitionSilent, showInterstitial, locale } = useApp();
   // The tab and the open team live in the URL, so a competition view can be
   // shared and reopened exactly (e.g. ?url=...&tab=2&team=t001).
-  const mainTab = tabIndexFromParam(params.get('tab'));
+  const rawTab = tabIndexFromParam(params.get('tab'));
   const teamDetail = params.get('team');
   const setView = (patch: { tab?: number; team?: string | null }) => {
     const p = new URLSearchParams(params.toString());
@@ -1532,6 +1572,7 @@ export default function CompetitionView({ id: idProp }: { id?: string }) {
       p.set('tab', TAB_SLUGS[patch.tab]);
       // The stats sub-tab only applies to the stats tab — drop it elsewhere.
       if (TAB_SLUGS[patch.tab] !== 'stats') p.delete('stat');
+      if (TAB_SLUGS[patch.tab] !== 'knockout') p.delete('kteam');
     }
     if ('team' in patch) {
       if (patch.team) p.set('team', patch.team); else p.delete('team');
@@ -1639,12 +1680,23 @@ export default function CompetitionView({ id: idProp }: { id?: string }) {
 
   const isAr = locale === 'ar';
 
+  // The knockout tab exists only when the competition has a tree; a link to it
+  // on one without falls back to the matches.
+  const trees = competition?.knockout ?? [];
+  const mainTab = TAB_SLUGS[rawTab] === 'knockout' && !trees.length ? 0 : rawTab;
   const mainTabs = [
     { label: isAr ? 'المباريات' : 'Matches',   icon: '⚽' },
     { label: isAr ? 'الترتيب'  : 'Standings',  icon: '📊' },
     { label: isAr ? 'الفرق'    : 'Teams',       icon: '👕' },
     { label: isAr ? 'إحصائيات' : 'Stats',       icon: '📈' },
+    ...(trees.length ? [{ label: isAr ? 'الأدوار الإقصائية' : 'Knockout', icon: '🏆' }] : []),
   ];
+  // The team whose road the knockout tab lights up, kept in the URL to share.
+  const setTrack = (team: string | null) => {
+    const p = new URLSearchParams(params.toString());
+    if (team) p.set('kteam', team); else p.delete('kteam');
+    router.replace(competitionHref(p.toString()), { scroll: false });
+  };
 
   if (compLoading && !competition) return (
     <>
@@ -1696,9 +1748,21 @@ export default function CompetitionView({ id: idProp }: { id?: string }) {
       {mainTab === 1 && <StandingsTab matches={matches} teams={teams} locale={locale} onTeamClick={t => setView({ team: t })} serverStandings={competition.standings} stickyTop={headH} />}
       {mainTab === 2 && <TeamsTab teams={teams} matches={matches} locale={locale} onTeamClick={t => setView({ team: t })} groupOrder={groupOrder} stages={groupStages} stickyTop={headH} />}
       {mainTab === 3 && <StatsTab matches={matches} teams={teams} locale={locale} stickyTop={headH} groupOrder={groupOrder} stages={matchStages} />}
+      {mainTab === 4 && trees.length > 0 && (
+        <KnockoutTab trees={trees} teams={teams} matches={matches} stages={competition.stages ?? []}
+          locale={locale} track={params.get('kteam')} onTrack={setTrack} />
+      )}
 
       {teamDetail && (
-        <TeamDetail teamId={teamDetail} matches={matches} teams={teams} locale={locale} compTitle={title} onClose={() => setView({ team: null })} onTeamClick={t => setView({ team: t })} />
+        <TeamDetail teamId={teamDetail} matches={matches} teams={teams} locale={locale} compTitle={title} stages={matchStages} onClose={() => setView({ team: null })} onTeamClick={t => setView({ team: t })}
+          onShowRoad={trees.some(tr => tr.ties.some(x => x.a.team === teamDetail || x.b.team === teamDetail)) ? () => {
+            const p = new URLSearchParams(params.toString());
+            p.set('tab', 'knockout');
+            p.set('kteam', teamDetail);
+            p.delete('team'); p.delete('teamtab'); p.delete('stat');
+            router.replace(competitionHref(p.toString()), { scroll: false });
+            window.scrollTo({ top: 0 });
+          } : undefined} />
       )}
     </>
   );

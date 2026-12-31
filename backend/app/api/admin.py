@@ -9,20 +9,23 @@ The ADMIN_API_KEY still works as a master key (see services/auth) for scripts.
 
 from __future__ import annotations
 
+import csv
+import io
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, Response, current_app, jsonify, request
 
 from app.extensions import db, limiter
-from app.models import (Ad, AdEvent, AdminUser, AppVersion, Competition,
+from app.models import (Ad, AdDailyStat, AdEvent, AdminUser, AdSettings, AppVersion, Competition,
                         DeviceFollow, Match, News, Team, Venue)
 from app.models import codes
-from app.services import auth, images, notifications, upload_gc, venue_contact, venue_names
+from app.services import ad_rollup, auth, images, notifications, upload_gc, venue_contact, venue_names
 from app.services.db_errors import admin_db_error
-from app.services.local_time import today_local
+from app.services.local_time import local_tz, today_local
+from app.api.serializers import ad_settings_dto
 
 admin_bp = Blueprint("admin", __name__)
 admin_bp.register_error_handler(SQLAlchemyError, admin_db_error)
@@ -545,6 +548,68 @@ def _ad_format(v) -> str:
     return v if v in _AD_FORMATS else "banner"
 
 
+# ── Ad field checks ──
+# The clients scheme-check every link before opening it and silently drop one
+# they can't open, so a mistyped link used to save fine and then the ad's button
+# just never appeared. Checking here tells the admin on save instead. Only the
+# fields in the request are checked, so an old ad with a bad value can still be
+# switched on/off; editing that field asks for a valid one.
+
+_AD_LINK_LABELS = {
+    "link": "الرابط", "facebook_link": "رابط فيسبوك",
+    "youtube_video": "رابط يوتيوب", "location_url": "رابط الموقع على الخريطة",
+}
+_AD_PHONE_LABELS = {"mobile_number": "رقم الموبايل", "whatsapp_number": "رقم واتساب"}
+# What both clients will open: http(s), tel:, mailto:, or a bare domain
+# ("example.com/page"), which they open as https.
+_AD_LINK_RE = re.compile(
+    r"(https?://[^\s/]+\S*|tel:\+?[\d\s-]{3,}|mailto:\S+@\S+"
+    r"|[a-z0-9-]+(\.[a-z0-9-]+)+([/?#]\S*)?)", re.I)
+_AD_IMAGE_RE = re.compile(r"https?://[^\s/]+\S*", re.I)
+_AD_PHONE_RE = re.compile(r"\+?[\d\s()-]+")
+# Arabic-Indic and Persian digits typed on an Arabic keyboard. The clients keep
+# ASCII digits only when building tel:/wa.me links, so these would vanish.
+_EASTERN_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _ad_phone(v) -> str | None:
+    s = (v or "").strip().translate(_EASTERN_DIGITS)
+    return s or None
+
+
+def _ad_bad_date(j: dict) -> str | None:
+    """An error for a date in the body that isn't a real YYYY-MM-DD date.
+
+    _parse_date turns garbage into None, which would quietly clear the date."""
+    for k, label in (("start_date", "تاريخ البدء"), ("expire_date", "تاريخ الانتهاء")):
+        v = j.get(k)
+        if v not in (None, ""):
+            try:
+                date.fromisoformat(str(v))
+            except ValueError:
+                return f"{label} غير صحيح"
+    return None
+
+
+def _ad_errors(ad: Ad, keys) -> str | None:
+    """The first problem with the fields named in `keys`, as the admin's message."""
+    for k, label in _AD_LINK_LABELS.items():
+        v = getattr(ad, k)
+        if k in keys and v and not _AD_LINK_RE.fullmatch(v.strip()):
+            return f"{label} غير صحيح — يجب أن يبدأ بـ https://"
+    if "image" in keys and ad.image and not _AD_IMAGE_RE.fullmatch(ad.image.strip()):
+        return "رابط الصورة غير صحيح — ارفع الصورة أو استخدم رابطًا يبدأ بـ https://"
+    for k, label in _AD_PHONE_LABELS.items():
+        v = getattr(ad, k)
+        if k in keys and v and (not _AD_PHONE_RE.fullmatch(v)
+                                or sum(c.isdigit() for c in v) < 6):
+            return f"{label} غير صحيح — أرقام فقط، مثل 01012345678"
+    if (("start_date" in keys or "expire_date" in keys)
+            and ad.start_date and ad.expire_date and ad.expire_date < ad.start_date):
+        return "تاريخ الانتهاء قبل تاريخ البدء"
+    return None
+
+
 def _ad_dto(a: Ad) -> dict:
     return {
         "id": a.id, "name": a.name, "image": a.image,
@@ -573,6 +638,8 @@ def create_ad():
     name = (j.get("name") or "").strip()
     if not name:
         return jsonify({"error": "اسم الإعلان مطلوب"}), 400
+    if (err := _ad_bad_date(j)):
+        return jsonify({"error": err}), 400
     ad = Ad(
         name=name,
         start_date=_parse_date(j.get("start_date"), default_today=False),
@@ -586,6 +653,11 @@ def create_ad():
     )
     for k in _AD_STR_FIELDS:
         setattr(ad, k, (j.get(k) or None))
+    for k in _AD_PHONE_LABELS:
+        setattr(ad, k, _ad_phone(getattr(ad, k)))
+    # Every field is new on create, so every one is checked.
+    if (err := _ad_errors(ad, _AD_STR_FIELDS + ("start_date", "expire_date"))):
+        return jsonify({"error": err}), 400
     db.session.add(ad)
     db.session.commit()
     return jsonify({"ad": _ad_dto(ad)}), 201
@@ -598,6 +670,8 @@ def update_ad(aid: int):
     if ad is None:
         return jsonify({"error": "الإعلان غير موجود"}), 404
     j = request.get_json(silent=True) or {}
+    if (err := _ad_bad_date(j)):
+        return jsonify({"error": err}), 400
     if "name" in j:
         name = (j.get("name") or "").strip()
         if not name:
@@ -606,6 +680,9 @@ def update_ad(aid: int):
     for k in _AD_STR_FIELDS:
         if k in j:
             setattr(ad, k, (j.get(k) or None))
+    for k in _AD_PHONE_LABELS:
+        if k in j:
+            setattr(ad, k, _ad_phone(getattr(ad, k)))
     if "start_date" in j:
         ad.start_date = _parse_date(j.get("start_date"), default_today=False)
     if "expire_date" in j:
@@ -622,6 +699,9 @@ def update_ad(aid: int):
         ad.feed_repeat = _ad_repeat(j.get("feed_repeat"))
     if "format" in j:
         ad.format = _ad_format(j.get("format"))
+    if (err := _ad_errors(ad, j.keys())):
+        db.session.rollback()
+        return jsonify({"error": err}), 400
     db.session.commit()
     return jsonify({"ad": _ad_dto(ad)})
 
@@ -642,6 +722,16 @@ def delete_ad(aid: int):
 # and a click when a CTA is tapped. One row per event (see AdEvent) so we can
 # report per-ad totals and daily trends without a third-party SDK.
 
+# A device's repeat of the same event inside this window is not counted: the
+# same ad seen again on the next scroll or reload is not a new impression, and a
+# double tap is one click. Per placement, so a feed view and an interstitial
+# view of one ad still count apart. Spoofable (a client can send any id), so it
+# cleans honest double counting; the rate limits stay the guard against abuse.
+_AD_REPEAT_WINDOW = {"impression": timedelta(minutes=30),
+                     "click": timedelta(minutes=1)}
+_DEVICE_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+
+
 def _record_ad_event(ad_id: int, kind: str):
     # Skip unknown ids quietly so a stale cached ad can't spam 404s meaningfully.
     if db.session.get(Ad, ad_id) is None:
@@ -653,10 +743,22 @@ def _record_ad_event(ad_id: int, kind: str):
     placement = ((j.get("placement") or "").strip() or None)
     if placement:
         placement = placement[:16]
-    db.session.add(AdEvent(ad_id=ad_id, kind=kind,
-                           platform=platform, placement=placement))
+    device = (j.get("device_id") or "").strip()
+    device = device if _DEVICE_ID_RE.fullmatch(device) else None
+    if device:
+        recent = (db.session.query(AdEvent.id)
+                  .filter(AdEvent.device_id == device, AdEvent.ad_id == ad_id,
+                          AdEvent.kind == kind,
+                          AdEvent.placement.is_(None) if placement is None
+                          else AdEvent.placement == placement,
+                          AdEvent.created_at >= datetime.utcnow() - _AD_REPEAT_WINDOW[kind])
+                  .first())
+        if recent is not None:
+            return jsonify({"ok": True, "counted": False})
+    db.session.add(AdEvent(ad_id=ad_id, kind=kind, platform=platform,
+                           placement=placement, device_id=device))
     db.session.commit()
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "counted": True})
 
 
 @admin_bp.post("/api/ads/<int:ad_id>/impression")
@@ -674,8 +776,11 @@ def ad_click(ad_id: int):
 @admin_bp.get("/api/admin/ads/stats")
 @auth.role_required("editor")
 def ad_stats():
-    """Per-ad impression/click totals + a 30-day daily series (impr & clicks)."""
-    since = datetime.utcnow() - timedelta(days=30)
+    """Per-ad impression/click totals + a 30-day daily series (impr & clicks).
+
+    Totals add the raw events to the per-day counts old events were folded into
+    (see services/ad_rollup), so they cover an ad's whole history."""
+    ad_rollup.maybe_rollup()
 
     totals: dict[int, dict[str, int]] = {}
     for ad_id, kind, n in (
@@ -684,9 +789,17 @@ def ad_stats():
     ):
         row = totals.setdefault(ad_id, {"impressions": 0, "clicks": 0})
         if kind == "impression":
-            row["impressions"] = n
+            row["impressions"] += n
         elif kind == "click":
-            row["clicks"] = n
+            row["clicks"] += n
+    for ad_id, imp, clk in (
+        db.session.query(AdDailyStat.ad_id, sa.func.sum(AdDailyStat.impressions),
+                         sa.func.sum(AdDailyStat.clicks))
+        .group_by(AdDailyStat.ad_id)
+    ):
+        row = totals.setdefault(ad_id, {"impressions": 0, "clicks": 0})
+        row["impressions"] += int(imp or 0)
+        row["clicks"] += int(clk or 0)
 
     ads_out = []
     for a in Ad.query.order_by(Ad.id.desc()).all():
@@ -700,21 +813,29 @@ def ad_stats():
             "ctr": round(clk / imp * 100, 1) if imp else 0.0,
         })
 
+    # Days are Cairo days (events are stored in UTC, which is still on yesterday
+    # for the first 2-3 hours of a Cairo day). SQL counts per UTC hour, which
+    # works the same on MySQL and SQLite, and Python moves each hour to its
+    # Cairo date — so DST is handled by zoneinfo, not by a fixed offset.
+    # The window is inside RETENTION_DAYS, so raw events cover it whole.
+    start_day = today_local() - timedelta(days=29)
+    since = ad_rollup.cairo_midnight_utc(start_day)
+    hour = ad_rollup.utc_hour_bucket(AdEvent.created_at)
     daily: dict[str, dict[str, int]] = {}
-    for d, kind, n in (
-        db.session.query(sa.func.date(AdEvent.created_at), AdEvent.kind, sa.func.count())
+    for h, kind, n in (
+        db.session.query(hour, AdEvent.kind, sa.func.count())
         .filter(AdEvent.created_at >= since)
-        .group_by(sa.func.date(AdEvent.created_at), AdEvent.kind)
+        .group_by(hour, AdEvent.kind)
     ):
-        row = daily.setdefault(str(d), {"impressions": 0, "clicks": 0})
+        row = daily.setdefault(ad_rollup.cairo_day_of(h).isoformat(),
+                               {"impressions": 0, "clicks": 0})
         if kind == "impression":
-            row["impressions"] = n
+            row["impressions"] += n
         elif kind == "click":
-            row["clicks"] = n
+            row["clicks"] += n
     # Zero-fill every calendar day in the window so the chart has one point per
     # day (quiet days read as 0) and each bar maps to a real date — sparse output
     # would collapse gaps and make per-day values unreadable.
-    start_day = (datetime.utcnow() - timedelta(days=29)).date()
     daily_out = []
     for i in range(30):
         key = (start_day + timedelta(days=i)).isoformat()
@@ -732,12 +853,206 @@ def ad_stats():
         row = by_placement.setdefault(placement or "unknown",
                                       {"impressions": 0, "clicks": 0})
         if kind == "impression":
-            row["impressions"] = n
+            row["impressions"] += n
         elif kind == "click":
-            row["clicks"] = n
+            row["clicks"] += n
+    for placement, imp, clk in (
+        db.session.query(AdDailyStat.placement, sa.func.sum(AdDailyStat.impressions),
+                         sa.func.sum(AdDailyStat.clicks))
+        .group_by(AdDailyStat.placement)
+    ):
+        row = by_placement.setdefault(placement or "unknown",
+                                      {"impressions": 0, "clicks": 0})
+        row["impressions"] += int(imp or 0)
+        row["clicks"] += int(clk or 0)
     placement_out = [{"placement": k, **v} for k, v in sorted(by_placement.items())]
 
     return jsonify({"ads": ads_out, "daily": daily_out, "by_placement": placement_out})
+
+
+# ── One ad's stats over a date range (the report for the advertiser) ──────────
+
+_AD_RANGE_MAX_DAYS = 366
+
+
+def _ad_range(ad: Ad) -> tuple[date, date] | str:
+    """The Cairo-date range from ?from=&to=, or an error message.
+
+    Defaults to the ad's campaign: its start (else the day it was created) up to
+    today, or its end date if that has passed."""
+    today = today_local()
+    created = (ad.created_at.replace(tzinfo=timezone.utc)
+               .astimezone(local_tz()).date()) if ad.created_at else today
+    default_to = min(today, ad.expire_date) if ad.expire_date else today
+    default_from = min(ad.start_date or created, default_to)
+    try:
+        frm = date.fromisoformat(request.args["from"]) if request.args.get("from") else default_from
+        to = date.fromisoformat(request.args["to"]) if request.args.get("to") else default_to
+    except ValueError:
+        return "التاريخ غير صحيح"
+    if to < frm:
+        return "تاريخ النهاية قبل تاريخ البداية"
+    if (to - frm).days >= _AD_RANGE_MAX_DAYS:
+        return f"المدة أطول من {_AD_RANGE_MAX_DAYS} يومًا"
+    return frm, to
+
+
+def _ad_range_stats(ad: Ad, frm: date, to: date) -> dict:
+    """Daily (Cairo) views and clicks for one ad, with the split by platform and
+    by placement. Reads raw events and the per-day rows older events were folded
+    into, so any range in the ad's history is complete."""
+    days: dict[date, list[int]] = {}
+    by_platform: dict[str, list[int]] = {}
+    by_placement: dict[str, list[int]] = {}
+
+    def add(day: date, kind_idx: int, platform: str | None, placement: str | None, n: int):
+        for table, key in ((days, day), (by_platform, platform or ""),
+                           (by_placement, placement or "")):
+            table.setdefault(key, [0, 0])[kind_idx] += n
+
+    hour = ad_rollup.utc_hour_bucket(AdEvent.created_at)
+    for h, kind, platform, placement, n in (
+        db.session.query(hour, AdEvent.kind, AdEvent.platform, AdEvent.placement,
+                         sa.func.count())
+        .filter(AdEvent.ad_id == ad.id,
+                AdEvent.created_at >= ad_rollup.cairo_midnight_utc(frm),
+                AdEvent.created_at < ad_rollup.cairo_midnight_utc(to + timedelta(days=1)))
+        .group_by(hour, AdEvent.kind, AdEvent.platform, AdEvent.placement)
+    ):
+        add(ad_rollup.cairo_day_of(h), 0 if kind == "impression" else 1,
+            platform, placement, n)
+    for r in AdDailyStat.query.filter(AdDailyStat.ad_id == ad.id,
+                                      AdDailyStat.day.between(frm, to)):
+        add(r.day, 0, r.platform, r.placement, r.impressions)
+        add(r.day, 1, r.platform, r.placement, r.clicks)
+
+    def ctr(imp: int, clk: int) -> float:
+        return round(clk / imp * 100, 1) if imp else 0.0
+
+    def split(table: dict[str, list[int]]) -> list[dict]:
+        rows = [{"key": k or "unknown", "impressions": v[0], "clicks": v[1],
+                 "ctr": ctr(*v)} for k, v in table.items() if v[0] or v[1]]
+        return sorted(rows, key=lambda r: -r["impressions"])
+
+    daily = []
+    d = frm
+    while d <= to:  # zero-filled: one row per day, quiet days read 0
+        imp, clk = days.get(d, (0, 0))
+        daily.append({"date": d.isoformat(), "impressions": imp, "clicks": clk})
+        d += timedelta(days=1)
+    imp = sum(r["impressions"] for r in daily)
+    clk = sum(r["clicks"] for r in daily)
+    return {
+        "ad": {"id": ad.id, "name": ad.name,
+               "start_date": ad.start_date.isoformat() if ad.start_date else None,
+               "expire_date": ad.expire_date.isoformat() if ad.expire_date else None},
+        "from": frm.isoformat(), "to": to.isoformat(),
+        "totals": {"impressions": imp, "clicks": clk, "ctr": ctr(imp, clk)},
+        "by_platform": split(by_platform),
+        "by_placement": split(by_placement),
+        "daily": daily,
+    }
+
+
+def _one_ad_stats(aid: int) -> dict | tuple:
+    ad = db.session.get(Ad, aid)
+    if ad is None:
+        return jsonify({"error": "الإعلان غير موجود"}), 404
+    rng = _ad_range(ad)
+    if isinstance(rng, str):
+        return jsonify({"error": rng}), 400
+    ad_rollup.maybe_rollup()
+    return _ad_range_stats(ad, *rng)
+
+
+@admin_bp.get("/api/admin/ads/<int:aid>/stats")
+@auth.role_required("editor")
+def ad_range_stats(aid: int):
+    out = _one_ad_stats(aid)
+    return out if isinstance(out, tuple) else jsonify(out)
+
+
+# Labels for the CSV, which goes to the advertiser (Arabic / English).
+_CSV_PLATFORM = {"web": "الموقع / Website", "android": "تطبيق أندرويد / Android app",
+                 "ios": "تطبيق iPhone / iPhone app", "unknown": "غير معروف / Unknown"}
+_CSV_PLACEMENT = {"interstitial": "ملء الشاشة / Fullscreen",
+                  "feed": "بين المباريات / In the match feed",
+                  "ads_page": "صفحة الإعلانات / Ads page", "unknown": "غير معروف / Unknown"}
+
+
+@admin_bp.get("/api/admin/ads/<int:aid>/stats.csv")
+@auth.role_required("editor")
+def ad_range_stats_csv(aid: int):
+    out = _one_ad_stats(aid)
+    if isinstance(out, tuple):
+        return out
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([out["ad"]["name"], f'{out["from"]} → {out["to"]}'])
+    w.writerow([])
+    head = ["المشاهدات / Views", "النقرات / Clicks", "نسبة النقر % / CTR %"]
+    w.writerow(["التاريخ / Date", *head])
+    for r in out["daily"]:
+        w.writerow([r["date"], r["impressions"], r["clicks"],
+                    round(r["clicks"] / r["impressions"] * 100, 1) if r["impressions"] else 0])
+    t = out["totals"]
+    w.writerow(["الإجمالي / Total", t["impressions"], t["clicks"], t["ctr"]])
+    for title, rows, labels in (("المنصة / Platform", out["by_platform"], _CSV_PLATFORM),
+                                ("مكان الظهور / Placement", out["by_placement"], _CSV_PLACEMENT)):
+        w.writerow([])
+        w.writerow([title, *head])
+        for r in rows:
+            w.writerow([labels.get(r["key"], r["key"]), r["impressions"], r["clicks"], r["ctr"]])
+    # BOM: Excel opens UTF-8 CSV as Arabic text only with it.
+    body = "\ufeff" + buf.getvalue()
+    name = f'ad-{aid}-{out["from"]}-{out["to"]}.csv'
+    return Response(body, mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# ── ad frequency (shared by web and Android) ─────────────────────────────────
+
+# Upper bounds keep a typo from hiding ads for days or locking users in.
+_AD_GAP_MAX_MINUTES = 24 * 60
+_AD_COUNTDOWN_MAX_SECONDS = 30
+
+
+def _bounded_int(v, lo: int, hi: int) -> int | None:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if lo <= n <= hi else None
+
+
+@admin_bp.get("/api/admin/ad-settings")
+@auth.role_required("editor")
+def get_ad_settings():
+    return jsonify({"ad_settings": ad_settings_dto(db.session.get(AdSettings, 1))})
+
+
+@admin_bp.put("/api/admin/ad-settings")
+@auth.role_required("editor")
+def set_ad_settings():
+    j = request.get_json(silent=True) or {}
+    s = db.session.get(AdSettings, 1)
+    if s is None:
+        s = AdSettings(id=1,
+                       interstitial_gap_minutes=AdSettings.DEFAULT_GAP_MINUTES,
+                       countdown_seconds=AdSettings.DEFAULT_COUNTDOWN_SECONDS)
+        db.session.add(s)
+    if "interstitial_gap_minutes" in j:
+        gap = _bounded_int(j.get("interstitial_gap_minutes"), 0, _AD_GAP_MAX_MINUTES)
+        if gap is None:
+            return jsonify({"error": f"المدة بين الإعلانات من 0 إلى {_AD_GAP_MAX_MINUTES} دقيقة"}), 400
+        s.interstitial_gap_minutes = gap
+    if "countdown_seconds" in j:
+        cd = _bounded_int(j.get("countdown_seconds"), 0, _AD_COUNTDOWN_MAX_SECONDS)
+        if cd is None:
+            return jsonify({"error": f"العداد من 0 إلى {_AD_COUNTDOWN_MAX_SECONDS} ثانية"}), 400
+        s.countdown_seconds = cd
+    db.session.commit()
+    return jsonify({"ad_settings": ad_settings_dto(s)})
 
 
 # ── app version gate ─────────────────────────────────────────────────────────
@@ -1271,6 +1586,10 @@ def stats():
         )
 
     # Per-competition rows, so the dashboard can show where entry is behind.
+    # `due` = matches whose day has come (Cairo, today included) still without a
+    # result: the real backlog. Future fixtures aren't late, and a postponed or
+    # cancelled match has no result to enter. match_date is stored as Cairo time.
+    due_before = datetime.combine(today_local() + timedelta(days=1), datetime.min.time())
     per_comp = []
     for c in comps:
         c_stage_ids = stages_by_comp.get(c.id, [])
@@ -1280,14 +1599,17 @@ def stats():
             )
             tot = q.count()
             done = q.filter_by(status=codes.MATCH_STATUS_COMPLETED).count()
+            due = q.filter(Match.status.in_(("scheduled", "live")),
+                           Match.match_date.isnot(None),
+                           Match.match_date < due_before).count()
         else:
-            tot = done = 0
+            tot = done = due = 0
         per_comp.append({
             "id": c.id,
             "name": c.name_ar or c.name_en or "",
             "sector": c.sector_ar or c.sector_en or "",
             "age": age_name.get(c.age_group_id, ""),
-            "played": done, "total": tot,
+            "played": done, "total": tot, "due": due,
             "followers": comp_follow_counts.get(c.id, 0),
         })
 

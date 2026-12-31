@@ -17,6 +17,7 @@ from sqlalchemy.orm import joinedload, selectinload
 from app.models import (
     Ad,
     AgeGroup,
+    AdSettings,
     AppVersion,
     Club,
     ClubStaff,
@@ -42,8 +43,9 @@ from app.models import (
 )
 from app.models import codes
 from app.extensions import db
-from app.services import venue_contact
+from app.services import knockout, venue_contact
 from app.services.local_time import today_local
+from app.services.short_names import club_short_name
 from app.services.tables import GROUP_ORDER
 
 ASSIST_DELIMITER = "صناعة الاهداف"
@@ -86,7 +88,18 @@ def config_blob(base_url: str) -> dict:
                         sa.or_(Ad.start_date.is_(None), Ad.start_date <= today),
                         sa.or_(Ad.expire_date.is_(None), Ad.expire_date >= today))
                 .order_by(Ad.id).all()],
+        "ad_settings": ad_settings_dto(db.session.get(AdSettings, 1)),
         "app_version": _app_version(),
+    }
+
+
+def ad_settings_dto(s: AdSettings | None) -> dict:
+    """The interstitial frequency rule both clients follow (defaults if unset)."""
+    return {
+        "interstitial_gap_minutes": (s.interstitial_gap_minutes if s
+                                     else AdSettings.DEFAULT_GAP_MINUTES),
+        "countdown_seconds": (s.countdown_seconds if s
+                              else AdSettings.DEFAULT_COUNTDOWN_SECONDS),
     }
 
 
@@ -238,6 +251,9 @@ def _ad(a: Ad) -> dict:
         "feed_position": a.feed_position,
         "feed_repeat": a.feed_repeat,
         "format": a.format,
+        # Both ends, so a client holding a cached config can tell an ad that
+        # hasn't started yet as well as one that has ended.
+        "start_date": a.start_date.isoformat() if a.start_date else None,
         "expire_date": a.expire_date.isoformat() if a.expire_date else None,
     }
 
@@ -313,6 +329,8 @@ def competition_data(competition_id: int) -> dict | None:
     season = comp.season
     season_window = (season.start_date, season.end_date) if season else None
     vnames = _venue_names()
+    stage_list = (Stage.query.filter_by(competition_id=competition_id)
+                  .order_by(Stage.stage_order, Stage.id).all())
     return {
         "competition": {
             "id": comp.id,
@@ -328,8 +346,12 @@ def competition_data(competition_id: int) -> dict | None:
         # group refers to by `stage_id`.
         "stages": [{"id": str(s.id), "name": _loc(s.name_ar, s.name_en),
                     "order": s.stage_order, "knockout": bool(s.is_knockout)}
-                   for s in Stage.query.filter_by(competition_id=competition_id)
-                   .order_by(Stage.stage_order, Stage.id).all()],
+                   for s in stage_list],
+        # The tree of each knockout stage that has one (services.knockout): who
+        # fills each tie, the score over its legs, and who went through. The
+        # matches stay in `matches` above; a tie names its own by id.
+        "knockout": [tree for s in stage_list if s.is_knockout
+                     for tree in [knockout.stage_tree(s)] if tree],
         "venues": [],
         # Served ready-made: only the server knows whether a stage carries its
         # points forward, so a client recomputing this would get it wrong. Reuse
@@ -523,6 +545,10 @@ def _team(t: Team, groups: list[Group], point_deduction: int = 0,
         # shows the club as the identity with the override beneath it — players
         # are registered with the federation under the club, not the academy.
         "club_name": _loc(club.name_ar, club.name_en) or "",
+        # For tight places (the knockout tree): the club's typed short name, or
+        # its trimmed name. Always the club's — the academy name is shown in full
+        # where there is room.
+        "short_name": club_short_name(club),
         "logo": club.logo_url,
         "field": None,
         "fieldurl": None,
@@ -1745,10 +1771,22 @@ def all_matches(
     # Only stages that resolve to a competition; a match whose stage doesn't is
     # skipped below, so it must be filtered in SQL BEFORE the limit or the limited
     # window could be partly dropped and return fewer than `limit` rows.
-    stage_comp = {
-        s.id: s.competition_id
-        for s in Stage.query.all()
-        if s.competition_id is not None
+    all_stages = [s for s in Stage.query.all() if s.competition_id is not None]
+    stage_comp = {s.id: s.competition_id for s in all_stages}
+    # A competition played in several stages numbers each stage's rounds and
+    # groups afresh, so a feed card must say which stage it is in. Named only
+    # when two or more of its stages have fixtures: a one-stage competition's
+    # cards stay as they were.
+    played = {sid for (sid,) in db.session.query(Match.stage_id)
+              .filter(Match.deleted_at.is_(None)).distinct()}
+    played_per_comp: dict[int, int] = {}
+    for st in all_stages:
+        if st.id in played:
+            played_per_comp[st.competition_id] = played_per_comp.get(st.competition_id, 0) + 1
+    stage_name = {
+        st.id: _loc(st.name_ar, st.name_en)
+        for st in all_stages
+        if played_per_comp.get(st.competition_id, 0) > 1
     }
     # competition_id -> season_id, so a match's season (hence its squad alias) is
     # a couple of dict hops from its stage.
@@ -1831,6 +1869,9 @@ def all_matches(
             "time": m.match_date.strftime("%H:%M") if m.match_date else "",
             "status": STATUS_OUT.get(m.status, "upcoming"),
             "group": m.round_label_ar or m.round_label_en or (m.group.name_ar or m.group.name_en if m.group else "") or "",
+            # {ar, en}, or null for a one-stage competition (or an unnamed stage).
+            # Additive: older clients ignore it.
+            "stage_name": stage_name.get(m.stage_id),
             "venue": venue,
             "venue_id": vid,
             "note": m.note_ar or m.note_en or None,

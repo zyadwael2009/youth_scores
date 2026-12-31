@@ -7,6 +7,7 @@ import '../../core/models/competition_data_model.dart';
 import '../../core/models/follows.dart';
 import '../../core/providers/app_provider.dart';
 import '../../core/utils/roster_position.dart';
+import '../../core/utils/stage_tabs.dart';
 import '../../core/utils/safe_launch.dart';
 import '../../widgets/common/cached_logo.dart';
 import '../../widgets/common/jersey_number.dart';
@@ -16,6 +17,7 @@ import '../match/match_detail_screen.dart';
 import '../club/club_detail_screen.dart';
 import '../coach/coach_detail_screen.dart';
 import '../player/player_detail_screen.dart';
+import '../competition/tabs/knockout_tab.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -186,6 +188,40 @@ class _TeamDetailScreenState extends State<TeamDetailScreen> {
         children: [
           // ── Fixed team header card ─────────────────────────────────────────
           _TeamHeaderCard(team: team, l10n: l10n),
+
+          // In a knockout tree: open it with this team's road lit up.
+          if ((provider.competition?.knockout ?? const [])
+              .any((t) => t.hasTeam(widget.teamId)))
+            Material(
+              color: AppColors.cardBg,
+              child: InkWell(
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => KnockoutRoadScreen(teamId: widget.teamId)),
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  decoration: BoxDecoration(
+                    border: Border(bottom: BorderSide(color: AppColors.border)),
+                  ),
+                  child: Row(children: [
+                    const Text('🏆', style: TextStyle(fontSize: 15)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        provider.isAr
+                            ? 'طريقه في الأدوار الإقصائية'
+                            : 'Its road in the knockout rounds',
+                        style: TextStyle(
+                            color: AppColors.aqua, fontSize: 13, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                    Icon(Icons.chevron_right, color: AppColors.hint, size: 20),
+                  ]),
+                ),
+              ),
+            ),
 
           // ── Scrollable tab strip ───────────────────────────────────────────
           _TabStrip(tabs: tabs, current: _page, onTap: _goTo),
@@ -834,13 +870,7 @@ class _MatchesPage extends StatelessWidget {
     if (matches.isEmpty) {
       return Center(child: Text(l10n.noMatches, style: TextStyle(color: AppColors.teal)));
     }
-    return ListView.builder(
-      primary: false,
-      padding: const EdgeInsets.all(12),
-      itemCount: matches.length,
-      itemBuilder: (context, i) {
-        final m = matches[i];
-        return MatchCard(
+    Widget card(Match m) => MatchCard(
           match: m,
           homeTeam: provider.teamById(m.homeTeamId),
           awayTeam: provider.teamById(m.awayTeamId),
@@ -850,9 +880,61 @@ class _MatchesPage extends StatelessWidget {
             MaterialPageRoute(builder: (_) => MatchDetailScreen(matchId: m.id)),
           ),
         );
-      },
+    // One section per stage when the competition has several (mirrors the
+    // website): the team can sit in a different group in each, and the cards'
+    // group names alone don't say which stage they belong to.
+    final comp = provider.competition;
+    final stages =
+        comp == null ? const <StageInfo>[] : stageTabs(comp, matches.map((m) => m.stageId));
+    if (stages.isEmpty) {
+      return ListView.builder(
+        primary: false,
+        padding: const EdgeInsets.all(12),
+        itemCount: matches.length,
+        itemBuilder: (context, i) => card(matches[i]),
+      );
+    }
+    final known = {for (final s in stages) s.id};
+    final rest = matches.where((m) => !known.contains(m.stageId)).toList();
+    return ListView(
+      primary: false,
+      padding: const EdgeInsets.all(12),
+      children: [
+        for (final s in stages)
+          if (matches.any((m) => m.stageId == s.id)) ...[
+            _StageHeader(
+              label: stageLabel(s.name, s.order, l10n),
+              count: matches.where((m) => m.stageId == s.id).length,
+            ),
+            for (final m in matches.where((m) => m.stageId == s.id)) card(m),
+          ],
+        // A match in a stage without a tab: untitled, at the end.
+        for (final m in rest) card(m),
+      ],
     );
   }
+}
+
+class _StageHeader extends StatelessWidget {
+  final String label;
+  final int count;
+  const _StageHeader({required this.label, required this.count});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 8, 4, 6),
+        child: Row(children: [
+          Text(label,
+              style: TextStyle(
+                  color: AppColors.aqua, fontSize: 12.5, fontWeight: FontWeight.w700)),
+          const SizedBox(width: 8),
+          Expanded(child: Container(height: 1, color: AppColors.border)),
+          const SizedBox(width: 8),
+          Text('$count',
+              style: TextStyle(
+                  color: AppColors.aqua, fontSize: 11, fontWeight: FontWeight.w700)),
+        ]),
+      );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
