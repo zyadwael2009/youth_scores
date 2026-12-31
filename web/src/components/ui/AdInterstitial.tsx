@@ -7,13 +7,16 @@ import type { AdItem } from '@/lib/types';
 interface Props {
   ad: AdItem;
   onClose: () => void;
+  /** Seconds before it can be closed (admin setting); 0 = closable at once. */
+  countdownSeconds: number;
 }
 
-export default function AdInterstitial({ ad, onClose }: Props) {
-  const [countdown, setCountdown] = useState(5);
-  const [canClose, setCanClose]   = useState(false);
+export default function AdInterstitial({ ad, onClose, countdownSeconds }: Props) {
+  const [countdown, setCountdown] = useState(countdownSeconds);
+  const [canClose, setCanClose]   = useState(countdownSeconds <= 0);
 
   useEffect(() => {
+    if (countdownSeconds <= 0) return;
     const id = setInterval(() => {
       setCountdown(n => {
         if (n <= 1) { clearInterval(id); setCanClose(true); return 0; }
@@ -21,7 +24,7 @@ export default function AdInterstitial({ ad, onClose }: Props) {
       });
     }, 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [countdownSeconds]);
 
   // One impression per shown ad.
   useEffect(() => { apiAdImpression(ad.id, 'interstitial'); }, [ad.id]);
@@ -42,9 +45,14 @@ export default function AdInterstitial({ ad, onClose }: Props) {
   return (
     <div className="fixed inset-0 z-[200] bg-black flex items-center justify-center">
 
-      {/* Fullscreen image or placeholder — the whole ad taps through to `link`. */}
+      {/* Fullscreen image or placeholder — the whole ad taps through to `link`,
+          but only once the countdown ends: a tap while the ad has just covered
+          the screen is usually the user still clicking their way in, and it
+          counted as a click and opened the advertiser. The CTA buttons below
+          stay live, since tapping one is deliberate. */}
       {link ? (
-        <a href={link} target="_blank" rel="noopener noreferrer" onClick={click}
+        <a href={link} target="_blank" rel="noopener noreferrer"
+          onClick={e => { if (canClose) click(); else e.preventDefault(); }}
           className="absolute inset-0 block">
           {hasImage
             ? <img src={cloudinaryUrl(ad.image, 1200)} alt={ad.name} className="w-full h-full object-contain" />

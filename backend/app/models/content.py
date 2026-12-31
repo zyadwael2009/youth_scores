@@ -99,12 +99,40 @@ class Ad(TimestampMixin, db.Model):
         return True
 
 
+class AdSettings(TimestampMixin, db.Model):
+    """How often the fullscreen ad may interrupt, shared by web and Android.
+
+    One row (id=1); absent means the defaults below. Kept on the server so both
+    clients follow one rule that the admin can tune without an app release."""
+
+    __tablename__ = "ad_settings"
+
+    DEFAULT_GAP_MINUTES = 3
+    DEFAULT_COUNTDOWN_SECONDS = 5
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # Minutes that must pass after one interstitial before the next may show.
+    # 0 = show on every competition open.
+    interstitial_gap_minutes: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=DEFAULT_GAP_MINUTES)
+    # Seconds before the interstitial can be closed.
+    countdown_seconds: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=DEFAULT_COUNTDOWN_SECONDS)
+    # The Cairo day old ad events were last folded into ad_daily_stats. Read
+    # and set under a row lock, so only one worker runs the rollup each day.
+    events_rolled_up_on: Mapped[date | None] = mapped_column(sa.Date)
+
+
 class AdEvent(db.Model):
     """First-party ad analytics: one row per impression or click.
 
     Written fire-and-forget from the public clients (no auth). An events table
     (rather than counters) keeps the full history so we can report per-ad totals
-    and per-day time-series. Deleting an ad removes its events (CASCADE)."""
+    and per-day time-series. Deleting an ad removes its events (CASCADE).
+
+    ``device_id`` is the same anonymous per-install id the follow tally uses; it
+    lets the server drop a device's repeat events (see _record_ad_event). Null
+    on events from older clients, which are kept as they come."""
 
     __tablename__ = "ad_events"
 
@@ -115,12 +143,44 @@ class AdEvent(db.Model):
     kind: Mapped[str] = mapped_column(sa.String(16), nullable=False)  # impression | click
     platform: Mapped[str | None] = mapped_column(sa.String(16))       # android | web | ios
     placement: Mapped[str | None] = mapped_column(sa.String(16))      # interstitial | feed
+    device_id: Mapped[str | None] = mapped_column(sa.String(64))
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime, nullable=False, default=datetime.utcnow
     )
 
     __table_args__ = (
         sa.Index("ix_ad_events_ad_kind_ts", "ad_id", "kind", "created_at"),
+        # The repeat check: this device's latest event of this kind for this ad.
+        sa.Index("ix_ad_events_device", "device_id", "ad_id", "kind", "created_at"),
+        # The date-range reads (daily chart, rollup) filter on time alone.
+        sa.Index("ix_ad_events_created", "created_at"),
+    )
+
+
+class AdDailyStat(db.Model):
+    """Ad events older than the retention window, folded into per-day counts.
+
+    ad_events gets a row per view, so it is never kept forever: services/
+    ad_rollup.py moves events older than RETENTION_DAYS here, one row per Cairo
+    day, ad, placement and platform, and deletes them. Totals read both tables,
+    so the numbers don't change. Empty placement/platform stand for unknown
+    (not NULL, so the unique key also holds on MySQL)."""
+
+    __tablename__ = "ad_daily_stats"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ad_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("ads.id", ondelete="CASCADE"), nullable=False)
+    day: Mapped[date] = mapped_column(sa.Date, nullable=False)  # Cairo date
+    placement: Mapped[str] = mapped_column(sa.String(16), nullable=False, default="")
+    platform: Mapped[str] = mapped_column(sa.String(16), nullable=False, default="")
+    impressions: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+    clicks: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0)
+
+    __table_args__ = (
+        sa.UniqueConstraint("ad_id", "day", "placement", "platform",
+                            name="uq_ad_daily_stat"),
+        sa.Index("ix_ad_daily_stats_day", "day"),
     )
 
 

@@ -1123,6 +1123,44 @@ _ANDROID_CERT_FINGERPRINTS = [
 ]
 
 
+def _db_timeout(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.environ.get(name, str(default))))
+    except ValueError:
+        return default
+
+
+def _apply_db_timeouts(app: Flask) -> None:
+    """Give the MySQL driver connect/read/write timeouts.
+
+    PyMySQL waits forever by default. A connection that dies silently mid-query
+    (a network blip between the app and the DB) then blocks its request thread
+    for good; enough of those and every gunicorn thread is stuck, which is the
+    most likely cause of the Dec 2026 outage. With timeouts the query fails
+    with an error instead, and the pool replaces the connection.
+
+    Applied here, not in Config, because the final DB URL is only known now
+    (tests swap it), and these arguments are MySQL-only. DB_READ_TIMEOUT=0 /
+    DB_WRITE_TIMEOUT=0 turn a limit off (the Dockerfile does that for the
+    migration step, where a big ALTER TABLE may legitimately run long)."""
+    uri = str(app.config.get("SQLALCHEMY_DATABASE_URI") or "")
+    if not uri.startswith("mysql"):
+        return
+    # Copy: from_object shares the Config class's dict with every app.
+    options = dict(app.config.get("SQLALCHEMY_ENGINE_OPTIONS") or {})
+    connect_args = dict(options.get("connect_args") or {})
+    for arg, env, default in (
+        ("connect_timeout", "DB_CONNECT_TIMEOUT", 10),
+        ("read_timeout", "DB_READ_TIMEOUT", 60),
+        ("write_timeout", "DB_WRITE_TIMEOUT", 60),
+    ):
+        seconds = _db_timeout(env, default)
+        if seconds > 0:
+            connect_args.setdefault(arg, seconds)
+    options["connect_args"] = connect_args
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = options
+
+
 def create_app(config_name: str | None = None) -> Flask:
     app = Flask(__name__)
 
@@ -1202,6 +1240,7 @@ def create_app(config_name: str | None = None) -> Flask:
         app.config["UPLOAD_FOLDER"] = os.path.join(app.instance_path, "uploads")
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
+    _apply_db_timeouts(app)
     db.init_app(app)
     migrate.init_app(app, db)
     limiter.init_app(app)
@@ -1221,6 +1260,7 @@ def create_app(config_name: str | None = None) -> Flask:
     from app.api.admin import admin_bp
     from app.api.auth import auth_bp
     from app.api.entry import entry_bp
+    from app.api.knockout import knockout_bp
     from app.api.manage import manage_bp
     from app.api.tla3bny import tla3bny_bp
 
@@ -1228,6 +1268,7 @@ def create_app(config_name: str | None = None) -> Flask:
     app.register_blueprint(admin_bp)
     app.register_blueprint(auth_bp)
     app.register_blueprint(entry_bp)
+    app.register_blueprint(knockout_bp)
     app.register_blueprint(manage_bp)
     app.register_blueprint(tla3bny_bp)
 
@@ -1683,5 +1724,10 @@ def create_app(config_name: str | None = None) -> Flask:
         if path.startswith(("api/", "uploads/")):
             abort(404)
         return _serve_frontend(path)
+
+    # Last, so the hung-request tracker is the outermost WSGI layer and sees every
+    # request from the start, before ProxyFix and any before_request hook.
+    from .watchdog import init_app as _init_watchdog
+    _init_watchdog(app)
 
     return app
